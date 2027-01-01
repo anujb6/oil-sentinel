@@ -1,6 +1,11 @@
 name: Refresh oil intelligence and deploy iPhone app
 on:
   workflow_dispatch:
+    inputs:
+      rehearse_retry:
+        description: "Make the first publish fail on purpose, to prove the retry works"
+        type: boolean
+        default: false
   schedule:
     # Daily morning refresh.
     - cron: "17 5 * * *"
@@ -73,6 +78,8 @@ jobs:
         id: deploy
         continue-on-error: true
         uses: actions/deploy-pages@v5
+        with:
+          artifact_name: ${{ inputs.rehearse_retry && 'rehearsal-missing-artifact' || 'github-pages' }}
       # GitHub's "Fetching artifact metadata failed" hit 9 of 70 runs in late December 2026: wait, then try once more.
       - name: Wait before publishing again
         if: steps.deploy.outcome == 'failure'
