@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
 """Free, public-data snapshot builder for Oil Sentinel.
 
-No EIA API key is needed: EIA publishes official per-series XLS files.
+EIA figures come from its official API (see scripts/eia_api.py), which needs a free key in EIA_API_KEY.
 Satellites: Element84 Earth Search STAC catalog for Copernicus Sentinel-2 L2A.
 Optional imagery: small COG crop of a tank farm; NOT a storage-volume estimate.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
-from io import BytesIO
+from datetime import date, datetime, timedelta, timezone
 import json
 import logging
 import os
@@ -18,6 +17,8 @@ import re
 from typing import Any
 
 import requests
+
+from eia_api import KEY_VARIABLE, EiaApi
 
 HERE = Path(__file__).resolve().parents[1]
 SITE = HERE / "site"
@@ -36,6 +37,7 @@ EIA_SERIES = {
     "gasoline": ("WGTSTUS1", "US gasoline stocks"),
     "distillate": ("WDISTUS1", "US distillate stocks"),
 }
+MAX_STOCK_THOUSAND_BARRELS = 5_000_000
 LOGGER = logging.getLogger("oil-sentinel")
 FORECAST_SPECS = {"us_crude": "US_SPEC", "cushing": "CUSHING_SPEC"}
 
@@ -44,35 +46,14 @@ def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def official_excel_url(series_id: str) -> str:
-    return f"https://www.eia.gov/dnav/pet/hist_xls/{series_id}w.xls"
-
-
 def eia_history_url(series_id: str) -> str:
     return f"https://www.eia.gov/dnav/pet/hist/LeafHandler.ashx?f=W&n=PET&s={series_id}"
 
 
-def unpack_eia_dataframe(frame: Any, series_id: str, name: str) -> dict:
-    """Normalize EIA 'Data 1' sheet; stock values are THOUSAND barrels."""
-    import pandas as pd
-
-    if len(frame.columns) < 2:
-        raise ValueError(f"EIA {series_id}: expected >= 2 columns")
-    # Column names after skiprows=2 are typically 'Date' and the long series title.
-    dates = pd.to_datetime(frame.iloc[:, 0], errors="coerce", format="mixed")
-    values = pd.to_numeric(frame.iloc[:, 1], errors="coerce")
-    obs = []
-    for timestamp, thousands in zip(dates, values):
-        if pd.isna(timestamp) or pd.isna(thousands):
-            continue
-        amount = float(thousands) / 1000.0
-        if amount <= 0 or amount > 5000:
-            continue
-        obs.append({"date": timestamp.date().isoformat(), "mb": round(amount, 3)})
-    # EIA may add corrections. Last occurrence of a date wins.
-    obs = list({point["date"]: point for point in obs}.values())
-    obs.sort(key=lambda p: p["date"])
-    return series_from_points(obs, series_id, name)
+def parse_eia_stocks(observations: list[tuple[str, float]], series_id: str, name: str) -> dict:
+    """A stock series' record from EIA's weekly values, which are THOUSAND barrels."""
+    points = [{"date": day, "mb": round(thousands / 1000.0, 3)} for day, thousands in observations if 0 < thousands <= MAX_STOCK_THOUSAND_BARRELS]
+    return series_from_points(points, series_id, name)
 
 
 def series_from_points(full_history: list[dict], series_id: str, name: str) -> dict:
@@ -97,47 +78,8 @@ def series_from_points(full_history: list[dict], series_id: str, name: str) -> d
     }
 
 
-def fetch_eia_series(session: requests.Session, series_id: str, name: str) -> dict:
-    import pandas as pd
-
-    url = official_excel_url(series_id)
-    response = session.get(url, headers=HEADERS, timeout=REQUEST_TIMEOUT)
-    response.raise_for_status()
-    if not response.content.startswith(b"\xd0\xcf\x11\xe0"):
-        raise ValueError(f"EIA {series_id}: response was not an .xls workbook")
-    frame = pd.read_excel(BytesIO(response.content), sheet_name="Data 1", skiprows=2, engine="xlrd")
-    return unpack_eia_dataframe(frame, series_id, name)
-
-
-def fetch_release_tables(session: requests.Session) -> dict:
-    """The newest week of each series from the release's own tables (see scripts/release_tables.py)."""
-    import release_tables as rt
-
-    texts = {}
-    for table, url in (("table1", rt.TABLE1_URL), ("table4", rt.TABLE4_URL)):
-        response = session.get(url, headers=HEADERS, timeout=REQUEST_TIMEOUT)
-        response.raise_for_status()
-        texts[table] = response.content.decode("utf-8", errors="replace")
-    return rt.ReleaseTables.parse(texts)
-
-
-def extend_from_release(series: dict[str, dict], releases: dict) -> list[str]:
-    """Adds each series' release-table week when its history workbook lags; returns the keys extended."""
-    import release_tables as rt
-
-    extended = []
-    for key, release in releases.items():
-        item = series.get(key)
-        if not item or not item.get("_full_history"):
-            continue
-        points = rt.ReleaseTables.extend(item["_full_history"], release)
-        if points is None:
-            continue
-        rebuilt = series_from_points(points, item["series_id"], item["name"])
-        rebuilt["source_note"] = "Newest week from EIA's release table; the history workbook had not updated yet."
-        series[key] = rebuilt
-        extended.append(key)
-    return extended
+def fetch_eia_series(api: EiaApi, series_id: str, name: str) -> dict:
+    return parse_eia_stocks(api.observations(f"PET.{series_id}.W"), series_id, name)
 
 
 def align_weeks(series: dict[str, dict], keys: tuple[str, ...]) -> str | None:
@@ -151,11 +93,8 @@ def align_weeks(series: dict[str, dict], keys: tuple[str, ...]) -> str | None:
         item = series[key]
         if item["as_of"] != common:
             kept = [p for p in item["_full_history"] if p["date"] <= common]
-            note = item.get("source_note")
             series[key] = series_from_points(kept, item["series_id"], item["name"])
             series[key]["source_note"] = "Held at the week every series has; this one already shows a newer week."
-            if note:
-                series[key]["source_note"] += " " + note
     return common
 
 
@@ -335,24 +274,19 @@ def build_forecast(series: dict[str, dict]) -> dict:
     return result
 
 
-WTI_DAILY_SERIES = "RWTC"
+WTI_DAILY_SERIES = "PET.RWTC.D"
+WTI_HISTORY_START = date(2009, 12, 1)  # the track record starts in 2010
 
 
-def fetch_wti_daily(session: requests.Session):
+def fetch_wti_daily(api: EiaApi):
     """EIA's daily WTI spot price (Cushing), the free official history used for the trader read's track record."""
     import pandas as pd
 
-    url = f"https://www.eia.gov/dnav/pet/hist_xls/{WTI_DAILY_SERIES}d.xls"
-    response = session.get(url, headers=HEADERS, timeout=REQUEST_TIMEOUT)
-    response.raise_for_status()
-    if not response.content.startswith(b"\xd0\xcf\x11\xe0"):
-        raise ValueError("WTI daily: response was not an .xls workbook")
-    frame = pd.read_excel(BytesIO(response.content), sheet_name="Data 1", skiprows=2, engine="xlrd")
-    prices = pd.Series(pd.to_numeric(frame.iloc[:, 1], errors="coerce").values, index=pd.to_datetime(frame.iloc[:, 0], errors="coerce"))
-    return prices[prices.index.notna()].dropna()
+    days, prices = zip(*api.observations(WTI_DAILY_SERIES, since=WTI_HISTORY_START))
+    return pd.Series(prices, index=pd.to_datetime(list(days)))
 
 
-def build_trader_read(series: dict[str, dict], session: requests.Session) -> dict:
+def build_trader_read(series: dict[str, dict], api: EiaApi) -> dict:
     """Bullish / bearish / neutral read of the last report, the next report's levels, and the tested track record."""
     import pandas as pd
     import forecast as fc
@@ -371,7 +305,7 @@ def build_trader_read(series: dict[str, dict], session: requests.Session) -> dic
     )
     result = {"status": "live", "latest": verdict.latest(), "levels": verdict.levels()}
     try:
-        result["record"] = verdict.track_record(fetch_wti_daily(session))
+        result["record"] = verdict.track_record(fetch_wti_daily(api))
     except Exception as exc:
         LOGGER.warning("WTI daily prices unavailable, no track record this build: %s", exc)
         result["record"] = {}
@@ -388,20 +322,11 @@ def trader_sentence(read: dict) -> str:
     return text
 
 
-def fetch_next_report(session: requests.Session, latest_week: str) -> dict:
-    """When the next weekly report is due, from EIA's schedule page (holiday moves) or its standard Wednesday rule."""
-    from datetime import date as date_type
-
+def next_report(latest_week: str) -> dict:
+    """When the next weekly report is due."""
     import release_schedule as rs
 
-    try:
-        response = session.get(rs.SCHEDULE_URL, headers=HEADERS, timeout=REQUEST_TIMEOUT)
-        response.raise_for_status()
-        schedule = rs.ReleaseSchedule.from_html(response.text)
-    except Exception as exc:
-        LOGGER.warning("EIA schedule page unavailable, using the standard rule: %s", exc)
-        schedule = rs.ReleaseSchedule()
-    return schedule.next_after(date_type.fromisoformat(latest_week))
+    return rs.ReleaseSchedule().next_after(date.fromisoformat(latest_week))
 
 
 def next_report_sentence(nxt: dict) -> str:
@@ -445,8 +370,9 @@ def forecast_sentence(fc: dict) -> str:
             f"Cushing {cu['change_mb']:+.1f} million. ")
 
 
-def build(existing: dict | None = None, session: requests.Session | None = None, now: datetime | None = None, render_images: bool = True) -> dict:
+def build(existing: dict | None = None, session: requests.Session | None = None, now: datetime | None = None, render_images: bool = True, api: EiaApi | None = None) -> dict:
     session = session or requests.Session()
+    api = api or EiaApi(os.environ.get(KEY_VARIABLE), session)
     now = now or utcnow()
     old = existing or {}
     snapshot = {
@@ -460,7 +386,7 @@ def build(existing: dict | None = None, session: requests.Session | None = None,
     }
     for key, (sid, name) in EIA_SERIES.items():
         try:
-            snapshot["eia"]["series"][key] = fetch_eia_series(session, sid, name)
+            snapshot["eia"]["series"][key] = fetch_eia_series(api, sid, name)
             LOGGER.info("EIA %-12s %s", key, snapshot["eia"]["series"][key]["as_of"])
         except Exception as exc:
             LOGGER.warning("EIA %s unavailable: %s", key, exc)
@@ -470,18 +396,12 @@ def build(existing: dict | None = None, session: requests.Session | None = None,
             if prior:
                 snapshot["eia"]["series"][key] = prior
     series = snapshot["eia"]["series"]
-    # The history workbooks can lag the release by hours: take the newest week from the release's own tables.
-    try:
-        extended = extend_from_release(series, fetch_release_tables(session))
-        if extended:
-            LOGGER.info("Release tables added the newest week to: %s", ", ".join(extended))
-    except Exception as exc:
-        LOGGER.warning("EIA release tables unavailable: %s", exc)
-        snapshot["errors"].append(f"EIA release tables (optional): {type(exc).__name__}")
     align_weeks(series, tuple(k for k in EIA_SERIES if k in series))
     required = ("cushing", "us_crude")
     if all(k in series for k in required):
         snapshot["eia"]["status"] = "live" if not any(f"EIA {k}:" in err for err in snapshot["errors"] for k in required) else "stale"
+    # When EIA was last read successfully; scripts/check_health.py fails the run once this gets old.
+    snapshot["eia"]["verified_at"] = snapshot["generated_at"] if snapshot["eia"]["status"] == "live" else (old.get("eia") or {}).get("verified_at")
     snapshot["eia"]["signal"] = pressure_signal(series) if snapshot["eia"]["status"] == "live" else {"key": "unavailable", "title": "Source needs refresh", "message": "Critical data may be stale. No current inventory assessment."}
     snapshot["forecast"] = {"status": "unavailable", "reason": "EIA history not refreshed on this build."}
     if snapshot["eia"]["status"] == "live":
@@ -494,13 +414,13 @@ def build(existing: dict | None = None, session: requests.Session | None = None,
     snapshot["trader"] = {"status": "unavailable", "reason": "EIA history not refreshed on this build."}
     if snapshot["eia"]["status"] == "live" and all(k in series for k in ("gasoline", "distillate")):
         try:
-            snapshot["trader"] = build_trader_read(series, session)
+            snapshot["trader"] = build_trader_read(series, api)
         except Exception as exc:
             LOGGER.warning("Trader read unavailable: %s", exc)
             snapshot["errors"].append(f"Trader read: {type(exc).__name__}")
             snapshot["trader"] = {"status": "unavailable", "reason": "The trader read could not be computed on this build."}
     us_week = (series.get("us_crude") or {}).get("as_of")
-    snapshot["next_report"] = fetch_next_report(session, us_week) if us_week else {}
+    snapshot["next_report"] = next_report(us_week) if us_week else {}
     for item in series.values():
         item.pop("_full_history", None)
     try:
