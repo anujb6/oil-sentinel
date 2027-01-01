@@ -5,7 +5,10 @@
 const BUILD = '__BUILD__';
 const CACHE = `oil-sentinel-${BUILD}`;
 const OFFLINE_HEADER = 'X-Oil-Sentinel-Offline';
-const SHELL = ['./', './index.html', './manifest.webmanifest', './icons/icon-192.png', './icons/apple-touch-icon.png'];
+// The versioned files and the data belong here too: activating deletes the previous cache, so a phone that goes
+// offline right after an update would otherwise open a page without its scripts.
+const SHELL = ['./', './index.html', `./style.css?v=${BUILD}`, `./chart.js?v=${BUILD}`, `./app.js?v=${BUILD}`, './data.json',
+  './manifest.webmanifest', './icons/icon-192.png', './icons/apple-touch-icon.png'];
 
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL.map(u => new Request(u, { cache: 'no-cache' })))).then(() => self.skipWaiting()));
