@@ -2,11 +2,10 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
-import pandas as pd
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from update import unpack_eia_dataframe, pressure_signal, fetch_stac, siri_briefing, build
+from update import parse_eia_stocks, pressure_signal, fetch_stac, siri_briefing, build, align_weeks
 
 
 def fake(name, last, diff, date='2026-10-30'):
@@ -14,18 +13,23 @@ def fake(name, last, diff, date='2026-10-30'):
 
 
 def test_parse_eia_thousands_to_millions_and_weekly_change():
-    frame = pd.DataFrame({'Date': ['2026-10-16','2026-10-23','2026-10-30'], 'data': [27594,26970,27250]})
-    actual = unpack_eia_dataframe(frame, 'W_EPC0_SAX_YCUOK_MBBL', 'Cushing')
+    actual = parse_eia_stocks([('2026-10-16',27594.0),('2026-10-23',26970.0),('2026-10-30',27250.0)], 'W_EPC0_SAX_YCUOK_MBBL', 'Cushing')
     assert actual['as_of'] == '2026-10-30'
     assert actual['mb'] == 27.25
     assert actual['week_change_mb'] == .28
     assert len(actual['history']) == 3
 
 
-def test_eia_filters_invalid_and_sorts():
-    frame = pd.DataFrame({'Date': ['bad','2026-10-30','2026-10-23'], 'data': ['bad',10000,11000]})
-    result = unpack_eia_dataframe(frame,'TEST','Test')
-    assert result['week_change_mb'] == -1
+def test_eia_drops_impossible_stocks():
+    result = parse_eia_stocks([('2026-10-16',0.0),('2026-10-23',11000.0),('2026-10-30',10000.0),('2026-11-06',9e9)],'TEST','Test')
+    assert result['as_of'] == '2026-10-30' and result['week_change_mb'] == -1
+
+
+def test_mixed_weeks_are_held_at_the_week_every_series_has():
+    base = [(f'2026-10-{d:02d}', 100000.0 + d) for d in (2, 9, 16, 23, 30)]
+    data = {'cushing': parse_eia_stocks([*base, ('2026-11-06', 27356.0)], 'C', 'c'), 'us_crude': parse_eia_stocks(base, 'U', 'u')}
+    assert align_weeks(data, ('cushing', 'us_crude')) == '2026-10-30'
+    assert data['cushing']['as_of'] == '2026-10-30' and 'Held at the week' in data['cushing']['source_note']
 
 
 def test_signal_mixed_does_not_fake_confirmation():
@@ -71,11 +75,12 @@ def test_stac_dedupes_scenes_per_day():
 
 
 def test_build_does_not_claim_live_eia_when_failed():
-    old={'eia':{'series':{'us_crude':fake('US',409.760,-.865),'cushing':fake('Cushing',27.25,.28)}}}
+    old={'eia':{'verified_at':'2026-11-11T05:00:00+00:00','series':{'us_crude':fake('US',409.760,-.865),'cushing':fake('Cushing',27.25,.28)}}}
     with patch('update.fetch_eia_series', side_effect=RuntimeError('offline')), patch('update.fetch_stac', side_effect=RuntimeError('offline')), patch('update.try_market_quote',side_effect=RuntimeError('offline')):
         result=build(old,session=FakeSession(),now=datetime(2026,11,12,tzinfo=timezone.utc),render_images=False)
     assert result['snapshot_mode']=='partial'
     assert result['eia']['status']=='stale'
+    assert result['eia']['verified_at']=='2026-11-11T05:00:00+00:00'
     assert result['eia']['signal']['key']=='unavailable'
 
 

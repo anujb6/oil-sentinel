@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-24.04
     environment:
       name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+      url: ${{ steps.deploy.outputs.page_url || steps.redeploy.outputs.page_url }}
     steps:
       - name: Checkout source
         uses: actions/checkout@v7
@@ -56,6 +56,8 @@ jobs:
             echo "No usable published snapshot; starting from the bundled file."
           fi
       - name: Fetch official inventories and satellite imagery
+        env:
+          EIA_API_KEY: ${{ secrets.EIA_API_KEY }}
         run: python scripts/update.py
       - name: Stamp the build
         # Versioned asset URLs and a new service worker per deploy, so phones never mix old and new files.
@@ -69,7 +71,19 @@ jobs:
           path: site
       - name: Publish
         id: deploy
+        continue-on-error: true
         uses: actions/deploy-pages@v5
+      # GitHub's "Fetching artifact metadata failed" hit 9 of 70 runs in late December 2026: wait, then try once more.
+      - name: Wait before publishing again
+        if: steps.deploy.outcome == 'failure'
+        run: sleep 30
+      - name: Publish again
+        id: redeploy
+        if: steps.deploy.outcome == 'failure'
+        uses: actions/deploy-pages@v5
+      - name: Check the oil data is fresh
+        # After publishing, so the app still gets its satellite and price updates while the run turns red.
+        run: python scripts/check_health.py site/data.json
       - name: Keep the schedule alive
         # GitHub turns off scheduled workflows in repos with no commits for 60 days; re-enabling resets that.
         if: always()
